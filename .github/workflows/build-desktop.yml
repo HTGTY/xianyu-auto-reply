@@ -1,0 +1,378 @@
+name: Build Desktop Packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Read version
+        id: ver
+        shell: bash
+        run: |
+          echo "version=$(python -c 'from launcher.version import CURRENT_VERSION; print(CURRENT_VERSION)')" >> "$GITHUB_OUTPUT"
+
+      - name: Build frontend
+        shell: bash
+        run: |
+          set -e
+          cd frontend
+          npm ci --no-audit --no-fund
+          npm run build
+          test -f dist/index.html
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          set -e
+          python -m pip install --upgrade pip
+          python -m pip install -r .github/requirements-desktop.txt
+          python -m pip install nuitka ordered-set zstandard
+
+      - name: Build launcher with Nuitka
+        shell: bash
+        run: |
+          set -e
+          APP_VER="${{ steps.ver.outputs.version }}"
+          python -m nuitka \
+            --standalone \
+            --windows-console-mode=disable \
+            --windows-company-name=XianyuAutoReply \
+            --windows-product-name=XianyuAutoReply \
+            --windows-product-version=${APP_VER}.0 \
+            --windows-file-version=${APP_VER}.0 \
+            --output-filename=XianyuAutoReply.exe \
+            --output-dir=build_output \
+            --include-package=launcher \
+            --include-package=common \
+            --include-package=http \
+            --include-package=urllib \
+            --include-package=email \
+            --include-package=playwright \
+            --include-package-data=playwright \
+            --include-package=patchright \
+            --include-package-data=patchright \
+            --include-package=uvicorn \
+            --include-package=fastapi \
+            --include-package=sqlalchemy \
+            --include-package=pydantic \
+            --include-package=pydantic_settings \
+            --include-package=email_validator \
+            --include-package=asyncmy \
+            --include-package=pymysql \
+            --include-package=redis \
+            --include-package=aiohttp \
+            --include-package=aiohttp_socks \
+            --include-package=httpx \
+            --include-package=httpcore \
+            --include-package=loguru \
+            --include-package=passlib \
+            --include-package=jose \
+            --include-package=Crypto \
+            --include-package=websockets \
+            --include-package=multipart \
+            --include-package=PIL \
+            --include-package=anyio \
+            --include-package=starlette \
+            --include-package=click \
+            --include-package=h11 \
+            --include-package=sniffio \
+            --include-package=idna \
+            --include-package=certifi \
+            --include-package=dateutil \
+            --include-package=apscheduler \
+            --include-package=python_socks \
+            --include-package=requests \
+            --include-package=pandas \
+            --include-package=openpyxl \
+            --include-package=qrcode \
+            --include-package=openai \
+            --include-package=bcrypt \
+            --include-package=DrissionPage \
+            --include-package=cv2 \
+            --include-package=paramiko \
+            --include-package=dotenv \
+            --include-package=cryptography \
+            --include-package=yarl \
+            --nofollow-import-to=test \
+            --nofollow-import-to=tests \
+            --nofollow-import-to=docs \
+            --nofollow-import-to=setuptools \
+            --nofollow-import-to=pip \
+            --nofollow-import-to=wheel \
+            --nofollow-import-to=nuitka \
+            --nofollow-import-to=pandas.tests \
+            --nofollow-import-to=sqlalchemy.testing \
+            --nofollow-import-to=passlib.tests \
+            --nofollow-import-to=Crypto.SelfTest \
+            --nofollow-import-to=qrcode.tests \
+            --nofollow-import-to=PyInstaller \
+            --nofollow-import-to=pygments \
+            --nofollow-import-to=pydoc \
+            --nofollow-import-to=doctest \
+            --nofollow-import-to=unittest \
+            --enable-plugin=tk-inter \
+            --assume-yes-for-downloads \
+            launcher/main.py
+
+      - name: Assemble dist
+        shell: bash
+        run: |
+          python - <<'PY'
+          import shutil, sys
+          from pathlib import Path
+
+          dist = Path("build_output/main.dist")
+          if not dist.is_dir():
+              raise SystemExit("Nuitka dist not found: " + str(dist))
+
+          ignore = shutil.ignore_patterns(
+              "__pycache__", "*.pyc", "*.pyo", "logs", "temp", "tmp",
+              ".pytest_cache", ".mypy_cache", "browser_data", "data",
+              ".env", ".env.example", "pyproject.toml",
+          )
+
+          for name in ("backend-web", "websocket", "scheduler", "common"):
+              dst = dist / name
+              if dst.exists():
+                  shutil.rmtree(dst)
+              shutil.copytree(name, dst, ignore=ignore)
+
+          fdst = dist / "frontend"
+          if fdst.exists():
+              shutil.rmtree(fdst)
+          (fdst).mkdir(parents=True)
+          shutil.copytree("frontend/dist", fdst / "dist", dirs_exist_ok=True)
+          # keep frontend source-free: only dist is needed
+          for extra in ("node_modules", "src", "public"):
+              p = fdst / extra
+              if p.exists():
+                  shutil.rmtree(p)
+
+          # Bundle a plain Python runtime for the child services (same as upstream bat).
+          base = Path(sys.base_prefix)
+          for fn in ("python.exe", "pythonw.exe"):
+              src = base / fn
+              if src.exists():
+                  shutil.copy2(src, dist / fn)
+          lib_src = base / "Lib"
+          lib_dst = dist / "Lib"
+          if lib_src.is_dir() and not lib_dst.exists():
+              shutil.copytree(lib_src, lib_dst)
+          print("dist assembled:", dist)
+          PY
+
+      - name: Install Chromium for Playwright/Patchright
+        shell: bash
+        run: |
+          set -e
+          export PLAYWRIGHT_BROWSERS_PATH="$GITHUB_WORKSPACE/build_output/main.dist/ms-playwright"
+          mkdir -p "$PLAYWRIGHT_BROWSERS_PATH"
+          python -m playwright install chromium
+          python -m patchright install chromium
+
+      - name: Clean and package
+        shell: bash
+        run: |
+          set -e
+          python - <<'PY'
+          import shutil
+          from pathlib import Path
+
+          dist = Path("build_output/main.dist")
+          for name in ("backend-web", "websocket", "scheduler"):
+              for sub in ("logs", "temp", "tmp", "browser_data"):
+                  p = dist / name / sub
+                  if p.exists():
+                      shutil.rmtree(p)
+              for env in (".env", ".env.example", "pyproject.toml"):
+                  p = dist / name / env
+                  if p.exists():
+                      p.unlink()
+          for p in list(dist.rglob("__pycache__")):
+              if p.is_dir():
+                  shutil.rmtree(p)
+          for pat in ("*.pyc", "*.pyo"):
+              for p in dist.rglob(pat):
+                  p.unlink()
+          for p in dist.rglob("*.log"):
+              if p.is_file() and "logs" in p.parts:
+                  p.unlink()
+          print("cleaned")
+          PY
+          APP_VER="${{ steps.ver.outputs.version }}"
+          ZIP="XianyuAutoReply-v${APP_VER}-windows-x64.zip"
+          rm -f "$ZIP"
+          7z a -tzip -mx=1 -mmt=on "$ZIP" "./build_output/main.dist/*" > /dev/null
+          ls -lh "$ZIP"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XianyuAutoReply-v${{ steps.ver.outputs.version }}-windows-x64
+          path: XianyuAutoReply-v${{ steps.ver.outputs.version }}-windows-x64.zip
+          retention-days: 90
+
+  unix:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x64
+            pbs: cpython-3.11.18%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz
+          - runner: macos-15
+            platform: macos-x64
+            pbs: cpython-3.11.18%2B20261215-x86_64-apple-darwin-install_only.tar.gz
+          - runner: macos-15-arm64
+            platform: macos-arm64
+            pbs: cpython-3.11.18%2B20261215-aarch64-apple-darwin-install_only.tar.gz
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Read version
+        id: ver
+        run: |
+          echo "version=$(python3 -c 'from launcher.version import CURRENT_VERSION; print(CURRENT_VERSION)')" >> "$GITHUB_OUTPUT"
+
+      - name: Download portable Python
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/pbs"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/pbs/py.tar.gz" \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/${{ matrix.pbs }}"
+          tar -xzf "$RUNNER_TEMP/pbs/py.tar.gz" -C "$RUNNER_TEMP/pbs"
+          echo "RUNTIME_PY=$RUNNER_TEMP/pbs/python/bin/python3" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/pbs/python/bin/python3" --version
+
+      - name: Build frontend
+        run: |
+          set -e
+          cd frontend
+          npm ci --no-audit --no-fund
+          npm run build
+          test -f dist/index.html
+
+      - name: Install Python dependencies
+        run: |
+          set -e
+          "$RUNTIME_PY" -m pip install --upgrade pip
+          "$RUNTIME_PY" -m pip install -r .github/requirements-desktop.txt
+
+      - name: Assemble portable bundle
+        run: |
+          set -e
+          PKG="package/XianyuAutoReply"
+          rm -rf package
+          mkdir -p "$PKG/frontend"
+          cp -R launcher backend-web websocket scheduler common "$PKG/"
+          cp -R frontend/dist "$PKG/frontend/dist"
+          cp -R "$RUNNER_TEMP/pbs/python" "$PKG/python"
+          cat > "$PKG/run.sh" <<'SH'
+          #!/bin/sh
+          DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          export PLAYWRIGHT_BROWSERS_PATH="$DIR/ms-playwright"
+          exec "$DIR/python/bin/python3" "$DIR/launcher/main.py" "$@"
+          SH
+          chmod +x "$PKG/run.sh"
+          ls -la "$PKG"
+
+      - name: Install Chromium for Playwright/Patchright
+        run: |
+          set -e
+          export PLAYWRIGHT_BROWSERS_PATH="$PWD/package/XianyuAutoReply/ms-playwright"
+          mkdir -p "$PLAYWRIGHT_BROWSERS_PATH"
+          "$RUNTIME_PY" -m playwright install chromium
+          "$RUNTIME_PY" -m patchright install chromium
+
+      - name: Smoke test
+        run: |
+          set -e
+          PKG="package/XianyuAutoReply"
+          test -f "$PKG/frontend/dist/index.html"
+          test -x "$PKG/python/bin/python3"
+          test -x "$PKG/run.sh"
+          "$PKG/python/bin/python3" -c "import tkinter, fastapi, playwright, pandas, cv2, DrissionPage, paramiko; print('imports ok')"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -qq >/dev/null 2>&1 || true
+            sudo apt-get install -y -qq xvfb >/dev/null 2>&1 || true
+            ( cd "$PKG" && timeout 15 xvfb-run -a ./run.sh > /tmp/run.log 2>&1 || true )
+            echo "--- run.log tail ---"
+            tail -n 20 /tmp/run.log || true
+          fi
+
+      - name: Clean and archive
+        run: |
+          set -e
+          PKG="package/XianyuAutoReply"
+          find "$PKG" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+          find "$PKG" -name '*.pyc' -delete 2>/dev/null || true
+          for svc in backend-web websocket scheduler; do
+            rm -rf "$PKG/$svc/logs" "$PKG/$svc/temp" "$PKG/$svc/tmp" "$PKG/$svc/browser_data"
+            rm -f "$PKG/$svc/.env" "$PKG/$svc/.env.example" "$PKG/$svc/pyproject.toml"
+          done
+          rm -rf "$PKG/data" "$PKG/logs"
+          # trim test data from the bundled interpreter to reduce size
+          rm -rf "$PKG/python/lib/python3.11/test" "$PKG/python/lib/python3.11/idlelib" || true
+          rm -rf "$PKG/python/include" || true
+          APP_VER="${{ steps.ver.outputs.version }}"
+          TAR="XianyuAutoReply-v${APP_VER}-${{ matrix.platform }}.tar.gz"
+          rm -f "$TAR"
+          tar -C package -czf "$TAR" XianyuAutoReply
+          ls -lh "$TAR"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XianyuAutoReply-v${{ steps.ver.outputs.version }}-${{ matrix.platform }}
+          path: XianyuAutoReply-v${{ steps.ver.outputs.version }}-${{ matrix.platform }}.tar.gz
+          retention-days: 90
+
+  release:
+    name: Publish Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, unix]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: List artifacts
+        run: ls -lh artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          body: |
+            Desktop packages built by GitHub Actions.
+            - Windows x64: zip with XianyuAutoReply.exe
+            - Linux x64 / macOS x64 / macOS arm64: portable tar.gz with bundled Python runtime, run `./run.sh`
